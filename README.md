@@ -1,6 +1,21 @@
 # fintrac-aml-etl-detector
 
-An end-to-end transaction monitoring pipeline for Anti-Money Laundering (AML) and elder financial exploitation, aligned with both the **US Bank Secrecy Act (BSA/AML)** and Canada's **FINTRAC** rules, built with **pandas, NumPy and PyArrow only**. It ingests a deliberately messy banking log, cleans it through modular `df.pipe()` steps into typed Parquet, and flags suspicious behaviour with fully vectorized rolling-window features. On a 5,000-transaction synthetic ledger it catches **all 6 ground-truth illicit transactions (100% recall)** at **85.7% precision**, sending only **0.14%** of activity to analyst review.
+**One $9,800 cash deposit is boring. Three of them in two days, from the same customer, is one of the oldest tricks in money laundering.**
+
+Banks in Canada and the US have to report cash of $10,000 or more, so people who want to stay invisible split their cash into deposits just under the line. This project is my version of the monitoring a bank runs to catch that. It takes a deliberately ugly transaction log (dollar signs in the amounts, three date formats, duplicated webhooks), cleans it into typed Parquet, and flags three patterns an AML analyst sees all the time: structuring, money mule pass-through and sudden account drains that often hit older customers.
+
+On a 5,000 transaction synthetic ledger it catches all 6 planted illicit transactions (100% recall) at 85.7% precision, and sends only 0.14% of activity to an analyst. The one false alarm is a legitimate home down payment, and the write-up below explains why that case is genuinely hard.
+
+## At a glance
+
+| | |
+|---|---|
+| **Field** | Financial crime compliance (AML), FinTech, data engineering |
+| **Language** | Python |
+| **Libraries** | pandas, NumPy, PyArrow, Streamlit, pytest |
+| **Techniques** | ETL with `df.pipe()`, time-based rolling windows, behavioural Z-scores, rule threshold tuning |
+| **Regulation it maps to** | FINTRAC (Canada), Bank Secrecy Act and FinCEN (US) |
+| **Data** | Synthetic, seeded and fully reproducible |
 
 ## Why the $10,000 line matters (BSA/AML and FINTRAC)
 
