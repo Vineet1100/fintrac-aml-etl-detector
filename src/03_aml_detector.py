@@ -5,6 +5,8 @@ Output: outputs/fintrac_suspicious_alerts.csv
 """
 from pathlib import Path
 
+from dataclasses import dataclass
+
 import numpy as np
 import pandas as pd
 
@@ -26,6 +28,23 @@ MULE_MIN_RATIO = 0.90
 OUTFLOW_TYPES = ["withdrawal", "transfer"]
 
 
+@dataclass(frozen=True)
+class Rules:
+    """Tunable detection thresholds. Defaults match the module constants above."""
+    near_threshold_min: float = NEAR_THRESHOLD_MIN
+    structuring_window: str = STRUCTURING_WINDOW
+    structuring_min_deposits: int = STRUCTURING_MIN_DEPOSITS
+    zscore_alert: float = ZSCORE_ALERT
+    zscore_min_history: int = ZSCORE_MIN_HISTORY
+    elder_min_amount: float = ELDER_MIN_AMOUNT
+    mule_window: pd.Timedelta = MULE_WINDOW
+    mule_min_inflow: float = MULE_MIN_INFLOW
+    mule_min_ratio: float = MULE_MIN_RATIO
+
+
+DEFAULT_RULES = Rules()
+
+
 def _rolling(df, col, window, how, **kwargs):
     """Per-user time-based rolling aggregate. df must be sorted by (user_id, timestamp), so the
     grouped result comes back in the same row order and can be realigned positionally."""
@@ -33,39 +52,39 @@ def _rolling(df, col, window, how, **kwargs):
     return pd.Series(getattr(r, how)().to_numpy(), index=df.index)
 
 
-def add_structuring_features(df):
-    """Count near-threshold cash deposits per user in a rolling 72h window, then flag the whole cluster."""
+def add_structuring_features(df, rules=DEFAULT_RULES):
+    """Count near-threshold cash deposits per user in a rolling window (72h default), then flag the whole cluster."""
     out = df.copy()
     out["is_near_threshold_deposit"] = (out["transaction_type"].eq("deposit")
-                                        & out["amount_cad"].between(NEAR_THRESHOLD_MIN, FINTRAC_THRESHOLD,
+                                        & out["amount_cad"].between(rules.near_threshold_min, FINTRAC_THRESHOLD,
                                                                     inclusive="left")).astype("int8")
-    out["structuring_count_72h"] = _rolling(out, "is_near_threshold_deposit", STRUCTURING_WINDOW, "sum").astype(int)
-    trigger = out["is_near_threshold_deposit"].eq(1) & out["structuring_count_72h"].ge(STRUCTURING_MIN_DEPOSITS)
+    out["structuring_count_72h"] = _rolling(out, "is_near_threshold_deposit", rules.structuring_window, "sum").astype(int)
+    trigger = out["is_near_threshold_deposit"].eq(1) & out["structuring_count_72h"].ge(rules.structuring_min_deposits)
     # Back-fill the next trigger time so earlier deposits in the same 72h cluster are flagged too.
     next_trigger = out["timestamp"].where(trigger).groupby(out["user_id"], observed=True).bfill()
     out["flag_structuring"] = (out["is_near_threshold_deposit"].eq(1)
-                               & (next_trigger - out["timestamp"]).le(pd.Timedelta(STRUCTURING_WINDOW)))
+                               & (next_trigger - out["timestamp"]).le(pd.Timedelta(rules.structuring_window)))
     return out
 
 
-def add_behavioral_zscore(df):
+def add_behavioral_zscore(df, rules=DEFAULT_RULES):
     """Z-score of each transaction against the user's prior 30 days (needs >= 5 prior transactions)."""
     out = df.copy()
     prior = dict(closed="left")
     mean = _rolling(out, "amount_cad", ZSCORE_WINDOW, "mean", **prior)
     std = _rolling(out, "amount_cad", ZSCORE_WINDOW, "std", **prior)
     count = _rolling(out, "amount_cad", ZSCORE_WINDOW, "count", **prior)
-    valid = count.ge(ZSCORE_MIN_HISTORY) & std.gt(0)
+    valid = count.ge(rules.zscore_min_history) & std.gt(0)
     out["rolling_mean_30d"] = mean.round(2)
     out["prior_txn_count_30d"] = count.fillna(0).astype(int)
     out["zscore_30d"] = ((out["amount_cad"] - mean) / std).where(valid).round(2)
     out["flag_elder_drain"] = (out["transaction_type"].isin(OUTFLOW_TYPES)
-                               & out["amount_cad"].ge(ELDER_MIN_AMOUNT)
-                               & out["zscore_30d"].ge(ZSCORE_ALERT))
+                               & out["amount_cad"].ge(rules.elder_min_amount)
+                               & out["zscore_30d"].ge(rules.zscore_alert))
     return out
 
 
-def add_mule_features(df):
+def add_mule_features(df, rules=DEFAULT_RULES):
     """Outflow within 2h of the user's previous transaction, a deposit of >= $5k, moving >= 90% of it."""
     out = df.copy()
     g = out.groupby("user_id", observed=True)
@@ -75,9 +94,9 @@ def add_mule_features(df):
     out["minutes_since_prev"] = ((out["timestamp"] - prev_time).dt.total_seconds() / 60).round(1)
     mule_out = (out["transaction_type"].isin(OUTFLOW_TYPES)
                 & prev_type.eq("deposit")
-                & prev_amount.ge(MULE_MIN_INFLOW)
-                & out["amount_cad"].ge(MULE_MIN_RATIO * prev_amount)
-                & (out["timestamp"] - prev_time).le(MULE_WINDOW))
+                & prev_amount.ge(rules.mule_min_inflow)
+                & out["amount_cad"].ge(rules.mule_min_ratio * prev_amount)
+                & (out["timestamp"] - prev_time).le(rules.mule_window))
     # Flag the funding deposit as well: it is the row right before a pass-through outflow.
     mule_in = mule_out.astype("int8").groupby(out["user_id"], observed=True).shift(-1, fill_value=0).eq(1)
     out["flag_mule"] = mule_out | mule_in
@@ -112,14 +131,14 @@ ALERT_COLUMNS = ["transaction_id", "user_id", "timestamp", "transaction_type", "
                  "is_illicit_ground_truth"]
 
 
-def detect(clean):
+def detect(clean, rules=DEFAULT_RULES):
     """Score every transaction and return (scored frame, flagged alerts)."""
     df = (clean
           .sort_values(["user_id", "timestamp"], kind="stable")
           .reset_index(drop=True)
-          .pipe(add_structuring_features)
-          .pipe(add_behavioral_zscore)
-          .pipe(add_mule_features)
+          .pipe(add_structuring_features, rules)
+          .pipe(add_behavioral_zscore, rules)
+          .pipe(add_mule_features, rules)
           .pipe(assign_alert_reason))
     alerts = df.loc[df["is_flagged"].eq(1), ALERT_COLUMNS].sort_values(["alert_reason", "user_id", "timestamp"])
     return df, alerts

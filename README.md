@@ -1,16 +1,21 @@
 # fintrac-aml-etl-detector
 
-An end-to-end Anti-Money Laundering (AML) and elder financial exploitation pipeline built with **pandas, NumPy and PyArrow only**. It ingests a deliberately messy banking log, cleans it through modular `df.pipe()` steps into typed Parquet, and flags suspicious behaviour with fully vectorized rolling-window features. On a 5,000-transaction synthetic ledger it catches **all 6 ground-truth illicit transactions (100% recall)** at **85.7% precision**, sending only **0.14%** of activity to analyst review.
+An end-to-end transaction monitoring pipeline for Anti-Money Laundering (AML) and elder financial exploitation, aligned with both the **US Bank Secrecy Act (BSA/AML)** and Canada's **FINTRAC** rules, built with **pandas, NumPy and PyArrow only**. It ingests a deliberately messy banking log, cleans it through modular `df.pipe()` steps into typed Parquet, and flags suspicious behaviour with fully vectorized rolling-window features. On a 5,000-transaction synthetic ledger it catches **all 6 ground-truth illicit transactions (100% recall)** at **85.7% precision**, sending only **0.14%** of activity to analyst review.
 
-## Why FINTRAC
+## Why the $10,000 line matters (BSA/AML and FINTRAC)
 
-In Canada, reporting entities must file a [Large Cash Transaction Report](https://fintrac-canafe.canada.ca/guidance-directives/transaction-operation/lctr-doie/lctr-doie-eng) with FINTRAC for cash receipts of **$10,000 CAD or more** (including multiple amounts totalling $10,000+ within 24 hours under the [24-hour rule](https://fintrac-canafe.canada.ca/guidance-directives/transaction-operation/24hour/1-eng)), and a Suspicious Transaction Report whenever there are reasonable grounds to suspect laundering. Criminals respond by shaping their behaviour around those rules. This project models three of the typologies an AML analyst sees most:
+Both countries draw a cash reporting line at $10,000, and both treat dodging it as a red flag:
 
-| Typology | Injected scenario | Detection logic |
+- **United States (BSA/AML).** Banks file a [Currency Transaction Report](https://www.ecfr.gov/current/title-31/subtitle-B/chapter-X/part-1010/subpart-C/section-1010.311) with FinCEN for cash transactions of more than $10,000, aggregating same-day activity by the same person. Breaking deposits up to stay under that line is **structuring**, a federal crime under [31 USC 5324](https://www.law.cornell.edu/uscode/text/31/5324) even when the money itself is clean. Alerts like the ones this pipeline raises feed the **Suspicious Activity Report** decision: banks file a SAR for suspicious transactions of $5,000 or more where a subject is identified, within 30 days of detection ([FinCEN SAR thresholds](https://www.fincen.gov/resources/sar/sar-thresholds-and-triggers/)).
+- **Canada (FINTRAC).** Reporting entities file a [Large Cash Transaction Report](https://fintrac-canafe.canada.ca/guidance-directives/transaction-operation/lctr-doie/lctr-doie-eng) for cash of $10,000 CAD or more, including amounts that add up to $10,000 within 24 hours under the [24-hour rule](https://fintrac-canafe.canada.ca/guidance-directives/transaction-operation/24hour/1-eng), plus a Suspicious Transaction Report when there are reasonable grounds to suspect laundering.
+
+Amounts are normalized to CAD (USD converted at a fixed 1.38), and the near-threshold band ($8,000 to $9,999.99) sits under both lines. The detector models three typologies a transaction monitoring analyst sees constantly:
+
+| Pattern (plain name and alert code) | Injected scenario | Detection logic |
 |---|---|---|
-| **Structuring / smurfing** | `USER_007` makes 3 cash deposits of $8,800 to $9,850 within 48h | ≥3 deposits of $8,000 to $9,999.99 inside a rolling **72h** window per user |
-| **Elder exploitation / account drain** | `USER_042` has 15 small transactions ($60 to $220), then wires out $42,000 | Outflow ≥ $10,000 with a **30-day behavioural Z-score ≥ 4** (needs ≥5 prior transactions) |
-| **Money mule pass-through** | `USER_019` receives $15,000 and wires out $14,600 within 90 minutes | `groupby('user_id').shift(1)`: outflow within **2h** of a deposit ≥ $5,000, moving ≥ **90%** of it |
+| **Split cash deposits** (structuring), `STRUCTURING`: cash broken into deposits just under $10,000 to avoid a report | `USER_007` makes 3 cash deposits of $8,800 to $9,850 within 48h | ≥3 deposits of $8,000 to $9,999.99 inside a rolling **72h** window per user |
+| **Sudden large outflow** (account drain), `ELDER_EXPLOITATION_DRAIN`: a quiet account, often an older customer's, suddenly sends out a large sum | `USER_042` has 15 small transactions ($60 to $220), then wires out $42,000 | Outflow ≥ $10,000 with a **30-day behavioural Z-score ≥ 4** (needs ≥5 prior transactions) |
+| **Money passed straight through** (money mule), `MULE_PASS_THROUGH`: an account used as a relay that forwards almost everything it receives | `USER_019` receives $15,000 and wires out $14,600 within 90 minutes | `groupby('user_id').shift(1)`: outflow within **2h** of a deposit ≥ $5,000, moving ≥ **90%** of it |
 
 Three legitimate decoys are also planted (a $28,000 home down payment, a $12,000 bonus followed by a small transfer, a one-off $9,200 car sale deposit) so the evaluation is not trivially perfect.
 
@@ -41,14 +46,26 @@ pip install -r requirements.txt
 python src/01_generate_messy_data.py     # writes data/raw_transactions.csv
 python src/02_clean_and_structure.py     # prints audit, writes data/clean_transactions.parquet
 python src/03_aml_detector.py            # prints alerts + metrics, writes outputs/fintrac_suspicious_alerts.csv
-pytest -q                                # 10 unit tests for the cleaning pipeline
+python src/04_rule_sweep.py              # optional: threshold sweep behind the tuning memo (~1 min)
+pytest -q                                # 13 unit tests (cleaning pipeline + detector)
 ```
 
 Everything is seeded (`np.random.seed(42)`), so every run reproduces the numbers below. Steps 02 and 03 together run in about 1 second.
 
+## Rule tuning memo
+
+[`docs/rule_tuning_memo.md`](docs/rule_tuning_memo.md) is a one-page analyst memo to a Fraud & Disputes team. It sweeps every threshold across 20 random ledgers (400,000 transactions, 681 illicit) with `src/04_rule_sweep.py` and covers current rule performance, false positive and miss analysis, and recommended changes. Headline: lowering the drain rule's history requirement from 5 to 3 and tiering its floor at $20k moves recall from 99.7% to **100%** and precision from 92.1% to **93.0%**. It also shows that amount and Z-score alone cannot separate legitimate home purchases from account drains.
+
 ## Live demo app
 
-`app.py` is a Streamlit front end that runs the same generate, clean and detect functions in memory and shows the data quality audit, the alerts table (with CSV download), the confusion matrix with precision and recall, a plain-language explainer for each typology, and a per-customer timeline chart. Streamlit is the only extra dependency, and the pipeline scripts themselves still need only pandas, NumPy and PyArrow.
+`app.py` is an interactive Streamlit app that runs the same generate, clean and detect code in the browser:
+
+- **Generate new ledgers.** Pick a seed, up to 50,000 transactions and 500 customers, and how many structuring rings, mule accounts, elder victims and legitimate look-alikes to plant. Anything other than the spec defaults places every case on random customers at random times, so the detector has to find them.
+- **Tune the rules live.** Sliders for every threshold (near-threshold floor, structuring window and count, Z-score cutoff and history, drain minimum, mule window, inflow and share moved). Alerts, precision and recall update instantly, with the change against the default rules.
+- **Upload your own CSV.** Any file with `user_id, timestamp, transaction_type, amount` (messy values welcome) goes through the cleaner and detector. Add an `is_illicit_ground_truth` column to get precision and recall.
+- **Inspect results.** Alerts table with CSV download, confusion matrix, recall by typology, false positives and missed cases side by side, per-customer timeline chart, and the data quality audit.
+
+Streamlit is the only extra dependency; the pipeline scripts themselves still need only pandas, NumPy and PyArrow.
 
 **Run locally**
 
@@ -131,9 +148,13 @@ fintrac-aml-etl-detector/
 ├── src/
 │   ├── 01_generate_messy_data.py
 │   ├── 02_clean_and_structure.py
-│   └── 03_aml_detector.py
+│   ├── 03_aml_detector.py
+│   └── 04_rule_sweep.py
+├── docs/
+│   └── rule_tuning_memo.md
 ├── tests/
-│   └── test_cleaning_pipeline.py
+│   ├── test_cleaning_pipeline.py
+│   └── test_detector.py
 ├── .streamlit/config.toml        # light theme, usage stats off
 ├── app.py                        # Streamlit demo
 ├── .gitignore

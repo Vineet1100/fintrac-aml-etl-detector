@@ -14,9 +14,7 @@ N_TRANSACTIONS = 5_000
 N_DUPLICATE_RETRIES = 50
 START = pd.Timestamp("2026-01-01")
 N_DAYS = 60
-USERS = [f"USER_{i:03d}" for i in range(1, 51)]
 ELDER_USER, STRUCT_USER, MULE_USER = "USER_042", "USER_007", "USER_019"
-COLUMNS = ["user_id", "timestamp", "transaction_type", "amount", "currency", "channel", "is_illicit_ground_truth"]
 
 
 def _rows(user, offsets, types, amounts, channel, illicit):
@@ -34,7 +32,7 @@ def _rows(user, offsets, types, amounts, channel, illicit):
 
 
 def build_injected():
-    """Ground-truth illicit patterns plus a few legitimate high-value decoys."""
+    """Spec scenario: one case per typology on fixed users, plus three legitimate decoys."""
     struct = _rows(STRUCT_USER, ["20 days 10:15:00", "20 days 18:40:00", "21 days 16:05:00"], "deposit",
                    np.random.uniform(8_800, 9_850, 3), "branch", 1)
 
@@ -54,7 +52,47 @@ def build_injected():
               [12_000.00, 3_000.00], "online", 0),                                       # bonus, partial transfer
         _rows("USER_030", ["15 days 13:20:00"], "deposit", [9_200.00], "branch", 0),         # one-off car sale
     ])
-    return pd.concat([struct, elder_base, elder_drain, mule, decoys], ignore_index=True)
+    return pd.concat([struct, elder_base, elder_drain, mule, decoys], ignore_index=True), [ELDER_USER]
+
+
+def _at(day_lo, day_hi, n=1, spread_h=0.0):
+    """n timestamps offsets: a random start day in [day_lo, day_hi) plus sorted jitter of up to spread_h hours."""
+    start = np.random.uniform(day_lo, day_hi) * 86_400
+    return pd.to_timedelta(np.sort(start + np.r_[0, np.random.uniform(0, spread_h * 3600, n - 1)]), unit="s").round("min")
+
+
+def build_random_injected(users, n_structuring, n_elder, n_mule, n_decoys, n_days):
+    """Randomly placed typology cases and legitimate decoys (used for any non-default scenario)."""
+    picks = np.random.choice(users, n_structuring + n_elder + n_mule + n_decoys, replace=False)
+    s_users, e_users = picks[:n_structuring], picks[n_structuring:n_structuring + n_elder]
+    m_users, d_users = picks[n_structuring + n_elder:-n_decoys or None], picks[len(picks) - n_decoys:]
+    frames = []
+    for u in s_users:
+        k = np.random.randint(3, 6)
+        frames.append(_rows(u, _at(2, n_days - 3, k, 48), "deposit", np.random.uniform(8_800, 9_900, k), "branch", 1))
+    for u in e_users:
+        base = pd.to_timedelta(np.sort(np.random.uniform(1, n_days - 10, 15)), unit="D").round("s")
+        frames.append(_rows(u, base, np.random.choice(["deposit", "withdrawal"], 15, p=[0.4, 0.6]),
+                            np.random.uniform(60, 220, 15), "branch", 0))
+        frames.append(_rows(u, _at(n_days - 9, n_days - 1), "wire_out", [np.random.uniform(20_000, 80_000)], "wire", 1))
+    for u in m_users:
+        inflow = np.random.uniform(6_000, 40_000)
+        t0 = _at(1, n_days - 1)[0]
+        frames.append(_rows(u, [t0, t0 + pd.Timedelta(minutes=int(np.random.randint(20, 115)))],
+                            ["deposit", "wire_out"], [inflow, inflow * np.random.uniform(0.92, 0.99)], "wire", 1))
+    for u, kind in zip(d_users, np.resize(["big_wire", "bonus", "one_deposit", "slow_deposits"], n_decoys)):
+        if kind == "big_wire":        # home or car purchase
+            frames.append(_rows(u, _at(1, n_days - 1), "wire_out", [np.random.uniform(15_000, 45_000)], "wire", 0))
+        elif kind == "bonus":         # large deposit, small share moved on
+            amt = np.random.uniform(10_000, 25_000)
+            frames.append(_rows(u, _at(1, n_days - 1, 2, 1), ["deposit", "transfer"],
+                                [amt, amt * np.random.uniform(0.1, 0.5)], "online", 0))
+        elif kind == "one_deposit":   # single near-threshold deposit
+            frames.append(_rows(u, _at(1, n_days - 1), "deposit", [np.random.uniform(8_000, 9_999)], "branch", 0))
+        else:                         # two near-threshold deposits a week apart
+            frames.append(_rows(u, _at(1, n_days - 9, 2, 24 * 8), "deposit",
+                                np.random.uniform(8_000, 9_999, 2), "branch", 0))
+    return pd.concat(frames, ignore_index=True), list(e_users)
 
 
 def corrupt(df):
@@ -116,17 +154,25 @@ def corrupt_rows(start_id):
     return rows
 
 
-def generate():
-    """Return the messy raw log (genuine rows + webhook retries + corrupt rows), shuffled."""
-    np.random.seed(42)
-    injected = build_injected()
+def generate(seed=42, n_transactions=N_TRANSACTIONS, n_users=50, n_structuring=1, n_elder=1, n_mule=1,
+             n_decoys=3, n_days=N_DAYS):
+    """Return the messy raw log (genuine rows + webhook retries + corrupt rows), shuffled.
 
-    n_base = N_TRANSACTIONS - len(injected)
+    The defaults reproduce the documented spec scenario exactly. Any other setting places every
+    typology case and decoy on random customers at random times.
+    """
+    np.random.seed(seed)
+    users = [f"USER_{i:03d}" for i in range(1, n_users + 1)]
+    spec = (seed, n_users, n_structuring, n_elder, n_mule, n_decoys, n_days) == (42, 50, 1, 1, 1, 3, N_DAYS)
+    injected, quiet_users = (build_injected() if spec else
+                             build_random_injected(users, n_structuring, n_elder, n_mule, n_decoys, n_days))
+
+    n_base = n_transactions - len(injected)
     n_pool = n_base + 500
-    users = [u for u in USERS if u != ELDER_USER]
+    users = [u for u in users if u not in quiet_users]  # elder victims keep their hand-built quiet history
     pool = pd.DataFrame({
         "user_id": np.random.choice(users, n_pool),
-        "timestamp": START + pd.to_timedelta(np.random.randint(0, N_DAYS * 86_400, n_pool), unit="s"),
+        "timestamp": START + pd.to_timedelta(np.random.randint(0, n_days * 86_400, n_pool), unit="s"),
         "transaction_type": np.random.choice(["deposit", "withdrawal", "transfer"], n_pool, p=[0.45, 0.35, 0.20]),
         "amount": np.round(np.clip(np.random.lognormal(np.log(250), 0.9, n_pool), 5, 7_000), 2),
         "currency": np.random.choice(["CAD", "USD"], n_pool, p=[0.9, 0.1]),
