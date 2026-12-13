@@ -33,7 +33,7 @@ Three legitimate decoys are also planted (a $28,000 home down payment, a $12,000
 ## Quickstart
 
 ```bash
-git clone https://github.com/<your-username>/fintrac-aml-etl-detector.git
+git clone https://github.com/Vineet1100/fintrac-aml-etl-detector.git
 cd fintrac-aml-etl-detector
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
@@ -45,6 +45,26 @@ pytest -q                                # 10 unit tests for the cleaning pipeli
 ```
 
 Everything is seeded (`np.random.seed(42)`), so every run reproduces the numbers below. Steps 02 and 03 together run in about 1 second.
+
+## Live demo app
+
+`app.py` is a Streamlit front end that runs the same generate, clean and detect functions in memory and shows the data quality audit, the alerts table (with CSV download), the confusion matrix with precision and recall, a plain-language explainer for each typology, and a per-customer timeline chart. Streamlit is the only extra dependency, and the pipeline scripts themselves still need only pandas, NumPy and PyArrow.
+
+**Run locally**
+
+```bash
+pip install -r requirements.txt
+streamlit run app.py        # opens http://localhost:8501
+```
+
+**Deploy free on Streamlit Community Cloud**
+
+1. Push this repo to GitHub (public, or private with Streamlit's GitHub access granted).
+2. Sign in at [share.streamlit.io](https://share.streamlit.io) with GitHub, click **Create app**, then **Yup, I have an app**.
+3. Set repository to this repo, branch `main` and file path `app.py`. Optionally pick a subdomain under **App URL**, such as `fintrac-aml-detector`. Under **Advanced settings** keep Python 3.12 or newer.
+4. Click **Deploy**. Streamlit installs `requirements.txt` and the app is live at `https://<subdomain>.streamlit.app` in a few minutes. Every push to `main` redeploys automatically.
+
+The app needs no secrets, API keys or data files, because it regenerates the seeded dataset on startup.
 
 ## What the cleaning stage fixes
 
@@ -114,6 +134,8 @@ fintrac-aml-etl-detector/
 │   └── 03_aml_detector.py
 ├── tests/
 │   └── test_cleaning_pipeline.py
+├── .streamlit/config.toml        # light theme, usage stats off
+├── app.py                        # Streamlit demo
 ├── .gitignore
 ├── requirements.txt
 └── README.md

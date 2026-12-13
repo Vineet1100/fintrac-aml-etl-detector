@@ -116,19 +116,21 @@ def corrupt_rows(start_id):
     return rows
 
 
-def main():
+def generate():
+    """Return the messy raw log (genuine rows + webhook retries + corrupt rows), shuffled."""
     np.random.seed(42)
     injected = build_injected()
 
     n_base = N_TRANSACTIONS - len(injected)
+    n_pool = n_base + 500
     users = [u for u in USERS if u != ELDER_USER]
     pool = pd.DataFrame({
-        "user_id": np.random.choice(users, n_base + 500),
-        "timestamp": START + pd.to_timedelta(np.random.randint(0, N_DAYS * 86_400, n_base + 500), unit="s"),
-        "transaction_type": np.random.choice(["deposit", "withdrawal", "transfer"], n_base + 500, p=[0.45, 0.35, 0.20]),
-        "amount": np.round(np.clip(np.random.lognormal(np.log(250), 0.9, n_base + 500), 5, 7_000), 2),
-        "currency": np.random.choice(["CAD", "USD"], n_base + 500, p=[0.9, 0.1]),
-        "channel": np.random.choice(["online", "mobile", "branch", "atm"], n_base + 500),
+        "user_id": np.random.choice(users, n_pool),
+        "timestamp": START + pd.to_timedelta(np.random.randint(0, N_DAYS * 86_400, n_pool), unit="s"),
+        "transaction_type": np.random.choice(["deposit", "withdrawal", "transfer"], n_pool, p=[0.45, 0.35, 0.20]),
+        "amount": np.round(np.clip(np.random.lognormal(np.log(250), 0.9, n_pool), 5, 7_000), 2),
+        "currency": np.random.choice(["CAD", "USD"], n_pool, p=[0.9, 0.1]),
+        "channel": np.random.choice(["online", "mobile", "branch", "atm"], n_pool),
         "is_illicit_ground_truth": 0,
     })
     # 6h quiet zone around hand-placed events keeps sequence-based features unambiguous.
@@ -142,13 +144,16 @@ def main():
     raw = corrupt(clean)
     retries = raw.sample(N_DUPLICATE_RETRIES, random_state=42)
     raw = pd.concat([raw, retries, corrupt_rows(len(clean) + 1)], ignore_index=True)
-    raw = raw.sample(frac=1, random_state=42).reset_index(drop=True)
+    return raw.sample(frac=1, random_state=42).reset_index(drop=True)
 
+
+def main():
+    raw = generate()
     RAW_PATH.parent.mkdir(parents=True, exist_ok=True)
     raw.to_csv(RAW_PATH, index=False, na_rep="NaN")
-    print(f"Wrote {len(raw):,} raw rows ({len(clean):,} genuine, {N_DUPLICATE_RETRIES} webhook retries, "
+    print(f"Wrote {len(raw):,} raw rows ({N_TRANSACTIONS:,} genuine, {N_DUPLICATE_RETRIES} webhook retries, "
           f"10 corrupt) to {RAW_PATH.relative_to(ROOT)}")
-    print(f"Ground-truth illicit transactions: {int(clean['is_illicit_ground_truth'].sum())}")
+    print(f"Ground-truth illicit transactions: {int(raw.drop_duplicates()['is_illicit_ground_truth'].sum())}")
 
 
 if __name__ == "__main__":

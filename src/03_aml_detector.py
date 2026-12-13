@@ -107,18 +107,26 @@ def evaluate(df):
     return matrix, precision, recall
 
 
-def main():
-    df = (pd.read_parquet(CLEAN_PATH)
+ALERT_COLUMNS = ["transaction_id", "user_id", "timestamp", "transaction_type", "channel", "amount_cad",
+                 "structuring_count_72h", "zscore_30d", "minutes_since_prev", "alert_reason",
+                 "is_illicit_ground_truth"]
+
+
+def detect(clean):
+    """Score every transaction and return (scored frame, flagged alerts)."""
+    df = (clean
           .sort_values(["user_id", "timestamp"], kind="stable")
           .reset_index(drop=True)
           .pipe(add_structuring_features)
           .pipe(add_behavioral_zscore)
           .pipe(add_mule_features)
           .pipe(assign_alert_reason))
+    alerts = df.loc[df["is_flagged"].eq(1), ALERT_COLUMNS].sort_values(["alert_reason", "user_id", "timestamp"])
+    return df, alerts
 
-    cols = ["transaction_id", "user_id", "timestamp", "transaction_type", "channel", "amount_cad",
-            "structuring_count_72h", "zscore_30d", "minutes_since_prev", "alert_reason", "is_illicit_ground_truth"]
-    alerts = df.loc[df["is_flagged"].eq(1), cols].sort_values(["alert_reason", "user_id", "timestamp"])
+
+def main():
+    df, alerts = detect(pd.read_parquet(CLEAN_PATH))
     ALERTS_PATH.parent.mkdir(parents=True, exist_ok=True)
     alerts.to_csv(ALERTS_PATH, index=False)
 
